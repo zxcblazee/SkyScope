@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Test / lint caches
+.pytest_cache/
+.ruff_cache/
+.coverage
+
+# Build output
+build/
+dist/
+*.manifest
+*.spec.bak
+
+# Local application output
+skyscope_out/
+*.log
