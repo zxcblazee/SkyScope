@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 
 from skyscope.core.classifier import ClassifiedComponent
+from skyscope.io.image_codec import write_image
 from skyscope.io.loader import Frame
 
 LOGGER = logging.getLogger("skyscope")
@@ -135,8 +136,10 @@ class OutputWriter:
         if change_mask is not None and any(event.ambiguous for event in event_list):
             filename = self.mask_dir / f"frame_{index:08d}_changes.png"
             mask_image = np.asarray(change_mask, dtype=np.uint8) * np.uint8(255)
-            if not cv2.imwrite(str(filename), mask_image):
-                LOGGER.warning("Could not write change mask %s", filename)
+            try:
+                write_image(filename, mask_image)
+            except OSError as exc:
+                LOGGER.warning("Could not write change mask %s: %s", filename, exc)
         return len(event_list)
 
     def _write_crop(self, frame: Frame, event: ClassifiedComponent, ordinal: int) -> None:
@@ -156,8 +159,10 @@ class OutputWriter:
         filename = self.preview_dir / (
             f"frame_{frame.ref.index:08d}_{event.category}_{ordinal:03d}.png"
         )
-        if not cv2.imwrite(str(filename), preview):
-            LOGGER.warning("Could not write preview crop %s", filename)
+        try:
+            write_image(filename, preview)
+        except OSError as exc:
+            LOGGER.warning("Could not write preview crop %s: %s", filename, exc)
 
     def flush(self) -> int:
         """Flush CSV buffers and return the byte offset for the next checkpoint."""

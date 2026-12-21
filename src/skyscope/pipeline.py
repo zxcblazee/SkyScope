@@ -56,14 +56,20 @@ def _checkpoint_matches(
     source_path: Path,
     source_id: str,
     config_id: str,
+    total_frames: int,
 ) -> bool:
-    return bool(
+    if not (
         state
         and state.get("version") == 1
         and state.get("source_path") == str(source_path)
         and state.get("source_signature") == source_id
         and state.get("config_signature") == config_id
         and isinstance(state.get("last_completed_index"), int)
+    ):
+        return False
+    last_completed = int(state["last_completed_index"])
+    return -1 <= last_completed < total_frames and (
+        not state.get("complete") or last_completed == total_frames - 1
     )
 
 
@@ -206,13 +212,14 @@ def run_scan(
         source_path=source_path,
         source_id=source_id,
         config_id=config_id,
+        total_frames=total,
     )
     if can_resume and not (out_path / "events.csv").is_file():
         logger.warning("Checkpoint report is missing; starting a clean scan")
         can_resume = False
 
     if previous_state and resume and not can_resume:
-        logger.warning("Input or settings changed; ignoring the old checkpoint")
+        logger.warning("Input, settings, or checkpoint state changed; ignoring the old checkpoint")
     if can_resume and previous_state and previous_state.get("complete"):
         if on_progress:
             on_progress(total, total)
@@ -263,6 +270,7 @@ def run_scan(
         on_progress(min(processed, total), total)
     committed_map_name = old_map_name
     frames_since_checkpoint = 0
+    expected_index = first_index
     exhausted_input = False
     was_stopped = False
 
@@ -272,6 +280,13 @@ def run_scan(
             start_index=first_index,
             exclude_paths=excluded,
         ):
+            if source_frame.ref.index != expected_index:
+                message = (
+                    f"Could not decode input frame(s) {expected_index} through "
+                    f"{source_frame.ref.index - 1}; see {out_path / 'skyscope.log'}"
+                )
+                logger.error(message)
+                raise RuntimeError(message)
             if stop_event.is_set():
                 was_stopped = True
                 break
@@ -330,6 +345,7 @@ def run_scan(
                 del detection
             stack.push(frame)
             last_completed = frame.ref.index
+            expected_index = last_completed + 1
             processed = min(total, last_completed + 1)
             frames_since_checkpoint += 1
             if on_progress:
@@ -353,6 +369,20 @@ def run_scan(
                 frames_since_checkpoint = 0
         else:
             exhausted_input = True
+
+        if exhausted_input and expected_index != total:
+            if expected_index < total:
+                message = (
+                    f"Could not decode input frame(s) {expected_index} through {total - 1}; "
+                    f"see {out_path / 'skyscope.log'}"
+                )
+            else:
+                message = (
+                    f"Input changed during the scan: expected {total} frames but encountered "
+                    f"frame index {expected_index - 1}"
+                )
+            logger.error(message)
+            raise RuntimeError(message)
 
         complete = exhausted_input
         if stop_event.is_set() and not exhausted_input:

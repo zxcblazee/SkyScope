@@ -18,6 +18,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from skyscope.io.image_codec import read_image
+
 LOGGER = logging.getLogger("skyscope")
 SUPPORTED_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".fits", ".fit", ".fts"}
 FITS_SUFFIXES = {".fits", ".fit", ".fts"}
@@ -291,10 +293,7 @@ def load_frame(ref: FrameRef, source: str | Path) -> Frame:
             elif bscale != 1.0 or bzero != 0.0:
                 pixels = raw.astype(np.float32) * bscale + bzero
     else:
-        flags = cv2.IMREAD_UNCHANGED
-        pixels = cv2.imread(os.fspath(path), flags)
-        if pixels is None:
-            raise OSError(f"OpenCV could not decode {path}")
+        pixels = read_image(path, cv2.IMREAD_UNCHANGED)
 
     try:
         image = _to_grayscale(pixels, path)
@@ -310,13 +309,20 @@ def iter_frames(
     exclude_paths: Sequence[str | Path] = (),
 ) -> Iterator[Frame]:
     """Yield decoded frames one at a time, optionally skipping committed frame indices."""
+    skipped = 0
     for ref in iter_frame_refs(source, exclude_paths=exclude_paths):
         if ref.index < start_index:
             continue
         try:
             yield load_frame(ref, source)
-        except Exception:
-            LOGGER.exception("Skipping unreadable frame %s (%s)", ref.index, ref.path)
+        except Exception as exc:
+            skipped += 1
+            if skipped <= 5:
+                LOGGER.warning("Skipping unreadable frame %s (%s): %s", ref.index, ref.path, exc)
+            elif skipped % 1_000 == 0:
+                LOGGER.warning("Skipped %d unreadable frames so far", skipped)
+    if skipped > 5:
+        LOGGER.warning("Skipped %d unreadable frames in total", skipped)
 
 
 def count_frames(source: str | Path, *, exclude_paths: Sequence[str | Path] = ()) -> int:

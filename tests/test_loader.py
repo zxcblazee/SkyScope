@@ -3,13 +3,31 @@ import numpy as np
 import tifffile
 from astropy.io import fits
 
+from skyscope.io.image_codec import write_image
 from skyscope.io.loader import count_frames, iter_frames
 
 
+def test_png_loads_from_unicode_path_without_cv2_imread(tmp_path, monkeypatch):
+    source = tmp_path / "Практика" / "НИИ" / "2025-09-11"
+    source.mkdir(parents=True)
+    expected = np.arange(12 * 16, dtype=np.uint16).reshape(12, 16)
+    write_image(source / "кадр.png", expected)
+
+    def reject_imread(*_args, **_kwargs):
+        raise AssertionError("Unicode-path raster reads must not use cv2.imread")
+
+    monkeypatch.setattr(cv2, "imread", reject_imread)
+
+    frames = list(iter_frames(source))
+
+    assert len(frames) == 1
+    assert np.array_equal(frames[0].image, expected)
+
+
 def test_png_multipage_tiff_and_fits_cube_are_yielded_one_plane_at_a_time(tmp_path):
-    source = tmp_path / "images"
+    source = tmp_path / "Папка снимков"
     source.mkdir()
-    assert cv2.imwrite(str(source / "00.png"), np.full((12, 16), 10, np.uint8))
+    write_image(source / "00.png", np.full((12, 16), 10, np.uint8))
     tifffile.imwrite(
         source / "01.tif",
         np.stack(
