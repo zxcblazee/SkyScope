@@ -1,4 +1,4 @@
-"""PySide6 desktop shell; all image work runs in a worker QThread."""
+"""PySide6 desktop interface for streaming scans and the internal result gallery."""
 
 from __future__ import annotations
 
@@ -11,8 +11,8 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QObject, Qt, QThread, QUrl, Signal, Slot
-from PySide6.QtGui import QColor, QDesktopServices, QImage, QPixmap
+from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
+from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -26,14 +26,13 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSizePolicy,
-    QSplitter,
-    QTableWidget,
-    QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from skyscope.config import AppConfig
+from skyscope.gui.gallery import PhotoGalleryWidget
 from skyscope.io.loader import Frame
 from skyscope.pipeline import ScanResult, run_scan
 
@@ -70,7 +69,7 @@ def _display_frame(frame: Frame, events: list, max_side: int) -> np.ndarray:
     for event in events:
         component = event.component
         x, y, box_width, box_height = component.bbox
-        color = (46, 125, 50) if event.category == "bird" else (93, 64, 55)
+        color = (60, 220, 190) if event.category == "bird" else (255, 188, 88)
         cv2.rectangle(
             rgb,
             (round(x * scale_x), round(y * scale_y)),
@@ -82,39 +81,33 @@ def _display_frame(frame: Frame, events: list, max_side: int) -> np.ndarray:
 
 
 class ScanWorker(QObject):
-    """QObject-like scan worker moved to QThread; callbacks become queued Qt signals."""
+    """Run one scan in a worker QThread and send only lightweight UI updates."""
 
     progress = Signal(int, int)
-    event_batch = Signal(object)
     frame_ready = Signal(object)
     scan_completed = Signal(object)
     scan_failed = Signal(str)
     task_finished = Signal()
 
-    def __init__(
-        self,
-        source: Path,
-        output_dir: Path,
-        config: AppConfig,
-    ) -> None:
+    def __init__(self, source: Path, output_dir: Path, config: AppConfig) -> None:
         super().__init__()
         self.source = source
         self.output_dir = output_dir
         self.config = config
         self._stop_event = threading.Event()
-        self._pending_events: list[dict] = []
         self._last_preview_at = 0.0
+        self._last_progress_at = 0.0
 
     def request_stop(self) -> None:
         self._stop_event.set()
 
-    def _queue_event(self, event: dict) -> None:
-        self._pending_events.append(event)
+    def _on_progress(self, current: int, total: int) -> None:
+        now = time.monotonic()
+        if current >= total or now - self._last_progress_at >= 0.1:
+            self.progress.emit(current, total)
+            self._last_progress_at = now
 
     def _on_frame(self, frame: Frame, events: list) -> None:
-        if self._pending_events:
-            self.event_batch.emit(tuple(self._pending_events))
-            self._pending_events.clear()
         now = time.monotonic()
         if now - self._last_preview_at >= 0.1:
             self.frame_ready.emit(_display_frame(frame, events, self.config.preview_max_side))
@@ -129,8 +122,7 @@ class ScanWorker(QObject):
                 config=self.config,
                 resume=True,
                 stop_event=self._stop_event,
-                on_progress=self.progress.emit,
-                on_event=self._queue_event,
+                on_progress=self._on_progress,
                 on_frame=self._on_frame,
             )
             self.scan_completed.emit(result)
@@ -142,6 +134,8 @@ class ScanWorker(QObject):
 
 
 class PreviewLabel(QLabel):
+    """Scaled live frame view; it holds only the most recent preview."""
+
     def __init__(self) -> None:
         super().__init__("Ожидание кадров…")
         self._source_pixmap: QPixmap | None = None
@@ -181,37 +175,37 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("SkyScope — анализ ночного неба")
-        self.resize(1_360, 860)
+        self.resize(1_280, 820)
+        self.setMinimumSize(960, 660)
         self._thread: QThread | None = None
         self._worker: ScanWorker | None = None
-        self._last_report: Path | None = None
 
         self.input_edit = QLineEdit()
         self.input_edit.setPlaceholderText("Папка со снимками PNG / JPG / TIFF / FITS")
         self.output_edit = QLineEdit()
-        self.output_edit.setPlaceholderText("Папка для CSV, превью и чекпоинта")
-        self.start_button = QPushButton("Старт")
+        self.output_edit.setPlaceholderText("Папка результатов и превью")
+        self.input_browse = QPushButton("Обзор…")
+        self.output_browse = QPushButton("Обзор…")
+        self.start_button = QPushButton("Начать анализ")
         self.start_button.setObjectName("primaryButton")
-        self.report_button = QPushButton("Открыть отчёт")
-        self.report_button.setEnabled(False)
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 1)
         self.progress_bar.setValue(0)
-        self.status_label = QLabel("Выберите папку с кадрами и начните анализ.")
+        self.status_label = QLabel("Выберите папку со снимками и запустите анализ.")
+        self.status_label.setObjectName("mutedLabel")
         self.preview = PreviewLabel()
-        self.events_table = QTableWidget(0, 5)
-        self.events_table.setHorizontalHeaderLabels(("Кадр", "Время", "Класс", "BBox", "Score"))
-        self.events_table.setAlternatingRowColors(True)
-        self.events_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.events_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.events_table.verticalHeader().setVisible(False)
-        self.events_table.horizontalHeader().setStretchLastSection(True)
-        self.events_table.setColumnWidth(0, 74)
-        self.events_table.setColumnWidth(1, 168)
-        self.events_table.setColumnWidth(2, 100)
-        self.events_table.setColumnWidth(3, 142)
+        self.gallery = PhotoGalleryWidget()
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self.gallery, "Фотогалерея")
+        self.tabs.addTab(self.preview, "Живой просмотр")
 
         self._build_layout()
+        self.input_browse.clicked.connect(self._choose_input)
+        self.output_browse.clicked.connect(self._choose_output)
+        self.start_button.clicked.connect(self._toggle_scan)
+        self.output_edit.editingFinished.connect(self._sync_gallery_path)
+        self.gallery.export_state_changed.connect(self._on_export_state_changed)
+
         theme = Path(__file__).with_name("theme.qss")
         try:
             self.setStyleSheet(theme.read_text(encoding="utf-8"))
@@ -221,51 +215,41 @@ class MainWindow(QMainWindow):
     def _build_layout(self) -> None:
         central = QWidget()
         outer = QVBoxLayout(central)
-        outer.setContentsMargins(22, 18, 22, 18)
+        outer.setContentsMargins(24, 20, 24, 20)
         outer.setSpacing(14)
 
+        heading_row = QHBoxLayout()
+        heading_stack = QVBoxLayout()
         heading = QLabel("SkyScope")
         heading.setObjectName("appTitle")
-        subtitle = QLabel("Потоковый анализ серий ночных снимков")
+        subtitle = QLabel("Потоковый анализ ночного неба")
         subtitle.setObjectName("subtitle")
-        outer.addWidget(heading)
-        outer.addWidget(subtitle)
+        heading_stack.addWidget(heading)
+        heading_stack.addWidget(subtitle)
+        heading_row.addLayout(heading_stack)
+        heading_row.addStretch(1)
+        outer.addLayout(heading_row)
 
-        controls = QGridLayout()
-        controls.setHorizontalSpacing(10)
-        controls.setVerticalSpacing(9)
-        controls.addWidget(QLabel("Папка кадров"), 0, 0)
-        controls.addWidget(self.input_edit, 0, 1)
-        input_browse = QPushButton("Обзор…")
-        input_browse.clicked.connect(self._choose_input)
-        controls.addWidget(input_browse, 0, 2)
-        controls.addWidget(QLabel("Папка результата"), 1, 0)
-        controls.addWidget(self.output_edit, 1, 1)
-        output_browse = QPushButton("Обзор…")
-        output_browse.clicked.connect(self._choose_output)
-        controls.addWidget(output_browse, 1, 2)
-        controls.addWidget(self.start_button, 0, 3, 2, 1)
-        controls.addWidget(self.report_button, 0, 4, 2, 1)
-        self.start_button.clicked.connect(self._toggle_scan)
-        self.report_button.clicked.connect(self._open_report)
-        outer.addLayout(controls)
+        paths_group = QGroupBox("Источник и результаты")
+        paths = QGridLayout(paths_group)
+        paths.setContentsMargins(16, 20, 16, 14)
+        paths.setHorizontalSpacing(12)
+        paths.setVerticalSpacing(10)
+        paths.addWidget(QLabel("Папка снимков"), 0, 0)
+        paths.addWidget(self.input_edit, 0, 1)
+        paths.addWidget(self.input_browse, 0, 2)
+        paths.addWidget(QLabel("Папка результатов"), 1, 0)
+        paths.addWidget(self.output_edit, 1, 1)
+        paths.addWidget(self.output_browse, 1, 2)
+        paths.addWidget(self.start_button, 0, 3, 2, 1)
+        paths.setColumnStretch(1, 1)
+        outer.addWidget(paths_group)
 
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        preview_group = QGroupBox("Текущий кадр")
-        preview_layout = QVBoxLayout(preview_group)
-        preview_layout.addWidget(self.preview)
-        events_group = QGroupBox("Найденные события")
-        events_layout = QVBoxLayout(events_group)
-        events_layout.addWidget(self.events_table)
-        splitter.addWidget(preview_group)
-        splitter.addWidget(events_group)
-        splitter.setStretchFactor(0, 3)
-        splitter.setStretchFactor(1, 2)
-        outer.addWidget(splitter, stretch=1)
+        outer.addWidget(self.tabs, stretch=1)
 
         status_row = QHBoxLayout()
-        status_row.addWidget(self.status_label, stretch=1)
-        status_row.addWidget(self.progress_bar, stretch=1)
+        status_row.addWidget(self.status_label, stretch=2)
+        status_row.addWidget(self.progress_bar, stretch=3)
         outer.addLayout(status_row)
         self.setCentralWidget(central)
 
@@ -275,13 +259,27 @@ class MainWindow(QMainWindow):
         if selected:
             self.input_edit.setText(selected)
             if not self.output_edit.text().strip():
-                self.output_edit.setText(str(Path(selected) / "skyscope_out"))
+                output = Path(selected) / "skyscope_out"
+                self.output_edit.setText(str(output))
+            self._sync_gallery_path()
 
     @Slot()
     def _choose_output(self) -> None:
-        selected = QFileDialog.getExistingDirectory(self, "Выберите папку результата")
+        selected = QFileDialog.getExistingDirectory(self, "Выберите папку результатов")
         if selected:
             self.output_edit.setText(selected)
+            self._sync_gallery_path()
+
+    @Slot()
+    def _sync_gallery_path(self) -> None:
+        output = self.output_edit.text().strip()
+        self.gallery.set_preview_dir(Path(output).expanduser() / "previews" if output else None)
+
+    def _set_scan_controls(self, enabled: bool) -> None:
+        self.input_edit.setEnabled(enabled)
+        self.output_edit.setEnabled(enabled)
+        self.input_browse.setEnabled(enabled)
+        self.output_browse.setEnabled(enabled)
 
     @Slot()
     def _toggle_scan(self) -> None:
@@ -289,7 +287,7 @@ class MainWindow(QMainWindow):
             self._worker.request_stop()
             self.start_button.setEnabled(False)
             self.start_button.setText("Остановка…")
-            self.status_label.setText("Остановка после текущего кадра; чекпоинт будет сохранён.")
+            self.status_label.setText("Остановка после текущего кадра; чекпоинт сохраняется.")
             return
 
         source = Path(self.input_edit.text().strip()).expanduser()
@@ -301,13 +299,24 @@ class MainWindow(QMainWindow):
             output_text = str(source / "skyscope_out")
             self.output_edit.setText(output_text)
         output_dir = Path(output_text).expanduser()
+        source_resolved = source.resolve()
+        output_resolved = output_dir.resolve()
+        if source_resolved == output_resolved or source_resolved.is_relative_to(output_resolved):
+            QMessageBox.warning(
+                self,
+                "SkyScope",
+                "Папка результатов не может совпадать с папкой снимков или быть её родительской. "
+                "Выберите внутреннюю папку результатов либо отдельное место.",
+            )
+            return
 
-        self._last_report = output_dir / "events.csv"
-        self.report_button.setEnabled(self._last_report.is_file())
+        self.gallery.set_preview_dir(output_dir / "previews")
+        self.gallery.set_busy(True)
+        self._set_scan_controls(False)
         self.progress_bar.setRange(0, 1)
         self.progress_bar.setValue(0)
-        self.status_label.setText("Подготовка списка кадров…")
-        self.start_button.setText("Стоп")
+        self.status_label.setText("Подготовка кадров…")
+        self.start_button.setText("Остановить")
         self.start_button.setEnabled(True)
 
         self._thread = QThread(self)
@@ -315,7 +324,6 @@ class MainWindow(QMainWindow):
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.progress.connect(self._update_progress)
-        self._worker.event_batch.connect(self._append_events)
         self._worker.frame_ready.connect(self.preview.set_preview)
         self._worker.scan_completed.connect(self._scan_completed)
         self._worker.scan_failed.connect(self._scan_failed)
@@ -327,55 +335,36 @@ class MainWindow(QMainWindow):
     @Slot(int, int)
     def _update_progress(self, current: int, total: int) -> None:
         total = max(1, total)
+        current = min(current, total)
         self.progress_bar.setRange(0, total)
-        self.progress_bar.setValue(min(current, total))
-        self.status_label.setText(f"Обработано кадров: {min(current, total):,} / {total:,}")
-
-    @Slot(object)
-    def _append_events(self, events: tuple[dict, ...]) -> None:
-        for event in events:
-            self._append_event(event)
-
-    def _append_event(self, event: dict) -> None:
-        if self.events_table.rowCount() >= 1_000:
-            self.events_table.removeRow(0)
-        row = self.events_table.rowCount()
-        self.events_table.insertRow(row)
-        bbox = ",".join(str(value) for value in event["bbox"])
-        values = (
-            str(event["frame"]),
-            str(event["timestamp"]),
-            str(event["class"]),
-            bbox,
-            f"{float(event['score']):.2f}",
-        )
-        color = "#2E7D32" if event["class"] == "bird" else "#5D4037"
-        for column, value in enumerate(values):
-            item = QTableWidgetItem(value)
-            item.setForeground(QColor(color))
-            self.events_table.setItem(row, column, item)
-        self.events_table.scrollToBottom()
+        self.progress_bar.setValue(current)
+        percentage = 100.0 * current / total
+        self.status_label.setText(f"Обработано {current:,} / {total:,} кадров · {percentage:.1f}%")
 
     @Slot(object)
     def _scan_completed(self, result: ScanResult) -> None:
-        self._last_report = result.report_path
-        self.report_button.setEnabled(result.report_path.is_file())
+        self.gallery.refresh()
+        self.gallery.set_busy(False)
         if result.already_complete:
-            self.status_label.setText("Сканирование уже завершено — отчёт готов.")
+            self.status_label.setText("Сканирование уже было завершено; галерея обновлена.")
         elif result.stopped:
             self.status_label.setText(
-                f"Остановлено на кадре {result.processed_frames:,}; чекпоинт сохранён."
+                f"Остановлено после {result.processed_frames:,} кадров; результаты сохранены."
             )
         else:
             self.status_label.setText(
-                f"Готово: {result.processed_frames:,} кадров, {result.event_count:,} событий."
+                f"Готово: {result.processed_frames:,} кадров · {result.event_count:,} событий."
             )
 
     @Slot(str)
     def _scan_failed(self, details: str) -> None:
+        self.gallery.refresh()
+        self.gallery.set_busy(False)
         self.status_label.setText("Ошибка анализа. Подробности записаны в skyscope.log.")
         QMessageBox.critical(
-            self, "Ошибка SkyScope", details.splitlines()[-1] if details else "Неизвестная ошибка"
+            self,
+            "Ошибка SkyScope",
+            details.splitlines()[-1] if details else "Неизвестная ошибка",
         )
 
     @Slot()
@@ -384,15 +373,15 @@ class MainWindow(QMainWindow):
         if self._thread is not None:
             self._thread.deleteLater()
         self._thread = None
+        self.gallery.set_busy(False)
+        self._set_scan_controls(True)
         self.start_button.setEnabled(True)
-        self.start_button.setText("Старт")
-        if self._last_report is not None:
-            self.report_button.setEnabled(self._last_report.is_file())
+        self.start_button.setText("Начать анализ")
 
-    @Slot()
-    def _open_report(self) -> None:
-        if self._last_report and self._last_report.is_file():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._last_report.resolve())))
+    @Slot(bool)
+    def _on_export_state_changed(self, exporting: bool) -> None:
+        self._set_scan_controls(not exporting)
+        self.start_button.setEnabled(not exporting)
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt override naming
         if self._worker is not None:
@@ -401,6 +390,14 @@ class MainWindow(QMainWindow):
                 self,
                 "SkyScope",
                 "Запрошена остановка. Дождитесь сохранения чекпоинта, затем закройте окно.",
+            )
+            event.ignore()
+            return
+        if self.gallery.export_in_progress:
+            QMessageBox.information(
+                self,
+                "SkyScope",
+                "Дождитесь завершения экспорта превью, затем закройте окно.",
             )
             event.ignore()
             return
