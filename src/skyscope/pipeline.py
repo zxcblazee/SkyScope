@@ -46,7 +46,10 @@ class ScanResult:
 
 
 def _config_signature(config: AppConfig) -> str:
-    payload = json.dumps(config.to_dict(), sort_keys=True, separators=(",", ":"))
+    values = config.to_dict()
+    # CPU and CUDA are execution choices; they must not invalidate a compatible scan.
+    values.pop("compute_backend", None)
+    payload = json.dumps(values, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -240,6 +243,7 @@ def run_scan(
     classifier = ObjectClassifier(settings)
     aligner = PhaseAligner()
     detector = ChangeDetector(settings)
+    logger.info("Compute backend: %s", detector.backend_name)
 
     if can_resume and previous_state:
         last_completed = int(previous_state["last_completed_index"])
@@ -412,7 +416,10 @@ def run_scan(
             time.monotonic() - started,
         )
     finally:
-        writer.close()
+        try:
+            writer.close()
+        finally:
+            detector.close()
 
     return ScanResult(
         total_frames=total,

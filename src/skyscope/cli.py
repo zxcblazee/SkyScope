@@ -61,6 +61,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=True,
         help="resume from a compatible checkpoint (default: enabled)",
     )
+    scan.add_argument(
+        "--backend",
+        choices=("auto", "cpu", "cuda"),
+        help="compute backend (default: CUDA when available, otherwise CPU)",
+    )
 
     commands.add_parser("gui", help="open the desktop interface")
     return parser
@@ -73,6 +78,8 @@ def _effective_config(args: argparse.Namespace) -> AppConfig:
         changes["z_threshold"] = args.z_threshold
     if args.align_frames is not None:
         changes["align_frames"] = args.align_frames
+    if args.backend is not None:
+        changes["compute_backend"] = args.backend
     return replace(config, **changes) if changes else config
 
 

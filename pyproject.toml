@@ -24,6 +24,7 @@ dev = [
     "pyinstaller>=6.5",
     "ruff>=0.3",
 ]
+gpu = ["cupy-cuda12x[ctk]>=14.3,<15"]
 
 [project.scripts]
 skyscope = "skyscope.cli:main"
