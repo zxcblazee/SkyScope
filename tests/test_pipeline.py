@@ -34,6 +34,7 @@ def test_scan_can_stop_and_resume_without_duplicate_report_rows(tmp_path):
             stop.set()
 
     settings = AppConfig(
+        compute_backend="cpu",
         history_size=3,
         z_threshold=5.0,
         noise_floor=1.0,
@@ -74,7 +75,7 @@ def test_scan_refuses_to_complete_when_no_frames_decode(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline_module, "iter_frames", lambda *_args, **_kwargs: iter(()))
 
     with pytest.raises(RuntimeError, match="Could not decode input frame"):
-        run_scan(source, output)
+        run_scan(source, output, config=AppConfig(compute_backend="cpu"))
 
     assert not (output / "checkpoint.json").exists()
 
@@ -85,6 +86,7 @@ def test_scan_retries_legacy_checkpoint_that_claimed_zero_frames_complete(tmp_pa
     source.mkdir()
     _make_sequence(source, frame_count=4)
     settings = AppConfig(
+        compute_backend="cpu",
         history_size=3,
         z_threshold=5.0,
         noise_floor=1.0,

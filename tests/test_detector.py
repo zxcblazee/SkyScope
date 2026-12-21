@@ -19,6 +19,7 @@ def test_median_mad_finds_an_elongated_track_and_a_strong_point():
 
     detector = ChangeDetector(
         AppConfig(
+            compute_backend="cpu",
             z_threshold=5.0,
             noise_floor=1.0,
             morphology_kernel=3,

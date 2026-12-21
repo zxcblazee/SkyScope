@@ -23,6 +23,7 @@ class AppConfig:
     morphology_kernel: int = 3
     tile_rows: int = 64
     cpu_workers: int = 2
+    compute_backend: str = "auto"
     max_components: int = 2_000
     align_frames: bool = False
     preview_max_side: int = 1_024
@@ -46,6 +47,8 @@ class AppConfig:
             raise ValueError("morphology_kernel must be a positive odd number")
         if self.tile_rows < 1 or self.preview_max_side < 1 or self.cpu_workers < 1:
             raise ValueError("tile_rows, cpu_workers, and preview_max_side must be positive")
+        if self.compute_backend not in {"auto", "cpu", "cuda"}:
+            raise ValueError("compute_backend must be auto, cpu, or cuda")
         if self.hotpixel_repeats < 2 or self.hotpixel_max_area < 1:
             raise ValueError("invalid hot-pixel settings")
         if self.track_window < 1 or self.track_radius_px <= 0:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
@@ -9,6 +10,9 @@ import cv2
 import numpy as np
 
 from skyscope.config import AppConfig
+from skyscope.core.cuda_backend import CudaMedianMadBackend
+
+LOGGER = logging.getLogger("skyscope")
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,9 +49,9 @@ class DetectionResult:
 class ChangeDetector:
     """Find pixels that differ significantly from the prior robust background.
 
-    Median and MAD are computed in horizontal tiles, so the detector does not create a
-    10-frame float32 copy of a 4K image. A compact quantized z-map is retained for
-    component scoring. Strong isolated points are restored after morphology so hot
+    The CPU median/MAD path uses horizontal tiles; an optional CuPy path offloads the
+    pixelwise calculation when CUDA is available. A compact quantized z-map is retained
+    for component scoring. Strong isolated points are restored after morphology so hot
     pixels and point-like artifacts remain classifiable.
     """
 
@@ -55,6 +59,31 @@ class ChangeDetector:
         self.config = config or AppConfig()
         size = self.config.morphology_kernel
         self._kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
+        self._cuda_backend: CudaMedianMadBackend | None = None
+        if self.config.compute_backend != "cpu":
+            try:
+                self._cuda_backend = CudaMedianMadBackend()
+                LOGGER.info("CUDA detector selected: %s", self._cuda_backend.device_name)
+            except RuntimeError as exc:
+                if self.config.compute_backend == "cuda":
+                    raise
+                LOGGER.info("CUDA unavailable; using CPU detector: %s", exc)
+
+    @property
+    def backend_name(self) -> str:
+        """Name the active detector backend for logs and diagnostics."""
+        if self._cuda_backend is not None:
+            return f"CUDA ({self._cuda_backend.device_name})"
+        return "CPU"
+
+    def close(self) -> None:
+        """Release any optional GPU memory held by the detector."""
+        backend, self._cuda_backend = self._cuda_backend, None
+        if backend is not None:
+            try:
+                backend.close()
+            except Exception:
+                LOGGER.debug("Could not release CUDA memory cleanly", exc_info=True)
 
     def _process_tile(
         self,
@@ -87,27 +116,15 @@ class ChangeDetector:
         np.clip(residual, 0.0, 255.0, out=residual)
         z_map[y0:y1] = residual
 
-    def detect(
-        self, current: np.ndarray, history: tuple[np.ndarray, ...] | list[np.ndarray]
-    ) -> DetectionResult:
-        """Return the thresholded mask and components for ``current``.
-
-        ``history`` must contain only preceding frames with the same dimensions. It may
-        contain fewer than the configured window for unit tests, but production scanning
-        calls this only after the complete history window has been collected.
-        """
-        if current.ndim != 2 or current.size == 0:
-            raise ValueError("current frame must be a non-empty grayscale image")
-        if not history:
-            raise ValueError("at least one previous frame is required")
-        if any(previous.shape != current.shape for previous in history):
-            raise ValueError("all frames must have the same dimensions")
-
+    def _compute_cpu_maps(
+        self,
+        current: np.ndarray,
+        history: tuple[np.ndarray, ...] | list[np.ndarray],
+        z_scale: float,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Compute the threshold mask and compact score map on the CPU."""
         height, width = current.shape
         mask = np.zeros((height, width), dtype=np.uint8)
-        # Preserve 1/8-z precision at ordinary thresholds while keeping the full-frame
-        # score map at one byte per pixel. Scale down only for unusually high thresholds.
-        z_scale = min(8.0, 255.0 / max(2.0 * self.config.z_threshold, 1.0))
         z_map = np.zeros((height, width), dtype=np.uint8)
         tile_ranges = [
             (y0, min(height, y0 + self.config.tile_rows))
@@ -131,6 +148,47 @@ class ChangeDetector:
         else:
             for tile_range in tile_ranges:
                 run_tile(tile_range)
+        return mask, z_map
+
+    def detect(
+        self, current: np.ndarray, history: tuple[np.ndarray, ...] | list[np.ndarray]
+    ) -> DetectionResult:
+        """Return the thresholded mask and components for ``current``.
+
+        ``history`` must contain only preceding frames with the same dimensions. It may
+        contain fewer than the configured window for unit tests, but production scanning
+        calls this only after the complete history window has been collected.
+        """
+        if current.ndim != 2 or current.size == 0:
+            raise ValueError("current frame must be a non-empty grayscale image")
+        if not history:
+            raise ValueError("at least one previous frame is required")
+        if any(previous.shape != current.shape for previous in history):
+            raise ValueError("all frames must have the same dimensions")
+
+        height, width = current.shape
+        # Preserve 1/8-z precision at ordinary thresholds while keeping the full-frame
+        # score map at one byte per pixel. Scale down only for unusually high thresholds.
+        z_scale = min(8.0, 255.0 / max(2.0 * self.config.z_threshold, 1.0))
+        mask: np.ndarray | None = None
+        z_map: np.ndarray | None = None
+        if self._cuda_backend is not None:
+            try:
+                mask, z_map = self._cuda_backend.compute_maps(
+                    current,
+                    history,
+                    z_threshold=self.config.z_threshold,
+                    noise_floor=self.config.noise_floor,
+                    z_scale=z_scale,
+                )
+            except Exception as exc:
+                if self.config.compute_backend == "cuda":
+                    raise RuntimeError(f"CUDA detector failed: {exc}") from exc
+                LOGGER.exception("CUDA detector failed; falling back to CPU")
+                self.close()
+        if mask is None or z_map is None:
+            mask, z_map = self._compute_cpu_maps(current, history, z_scale)
+
         if self.config.morphology_kernel > 1:
             cv2.morphologyEx(mask, cv2.MORPH_OPEN, self._kernel, dst=mask)
             strong_points = np.empty((height, width), dtype=np.bool_)
